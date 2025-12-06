@@ -12,6 +12,14 @@ OUTPUT_PATH = os.path.join("videos", "output_video.mp4")
 # Load a pre-trained YOLOv8 model (small and fast)
 # We will use a model that has been trained on the COCO dataset, which includes 'person' and 'sports ball'.
 model = YOLO('yolov8n.pt')
+# --- NEW GLOBAL VARIABLES FOR POSSESSION TRACKING ---
+# Stores the tracker_id of the player who currently has possession
+current_possessing_player_id = None 
+# Stores the number of consecutive frames the new closest player has been closest
+possession_frame_buffer = 0 
+# Define the number of frames a player must be closest before possession is assigned
+POSSESSION_THRESHOLD = 5 
+
 
 # 2. Define Annotators and Classes
 # Setup the Bounding Box Annotator
@@ -50,6 +58,8 @@ print(f"Loaded Model Classes: {CLASS_NAMES_DICT}")
 # 3. Define the Frame Processing Function
 # This function runs for every frame of the video
 def process_frame(frame: np.ndarray, index: int) -> np.ndarray:
+    # Declare global variables to be modified inside this function
+    global current_possessing_player_id, possession_frame_buffer
     # Run tracking on the frame. 'persist=True' keeps track IDs between frames.
     results = model.track(frame, persist=True, tracker="bytetrack.yaml", classes=[0, 32])[0]
 
@@ -59,33 +69,51 @@ def process_frame(frame: np.ndarray, index: int) -> np.ndarray:
     # Filter detections to only include 'person' (0) and 'sports ball' (32)
     detections = detections[np.isin(detections.class_id, TARGET_CLASSES)]
     
-    # --- POSSESSION LOGIC START ---
+    # --- NEW POSSESSION LOGIC START (with Buffer) ---
     
     # Separate players and ball detections
     player_detections = detections[detections.class_id == 0]     # Class ID 0 is 'person'
     ball_detections = detections[detections.class_id == 32]      # Class ID 32 is 'sports ball'
 
-    ball_center = None
-    closest_player_id = None
+    closest_player_id_current_frame = None
     min_distance = float('inf')
 
-    # 1. If ball is detected, get its center
-    if len(ball_detections) == 1:
-        # CORRECTED: Use the manual helper function on the raw xyxy data
+    # 1. Find the closest player in the current frame
+    # Note: Added check for ball and tracker_id existence
+    if len(ball_detections) == 1 and player_detections.tracker_id is not None:
         ball_center = get_center_point(ball_detections.xyxy[0]) 
 
-        # 2. Iterate through players to find the closest one
         for player_index in range(len(player_detections)):
-            # CORRECTED: Use the manual helper function on the raw xyxy data
             player_center = get_center_point(player_detections.xyxy[player_index])
-            
-            # 3. Calculate distance
             distance = calculate_distance(ball_center, player_center)
 
-            # 4. Identify Closest Player
             if distance < min_distance:
                 min_distance = distance
-                closest_player_id = player_detections.tracker_id[player_index]
+                # Track the closest player ID for the current frame
+                closest_player_id_current_frame = player_detections.tracker_id[player_index]
+
+    
+    # 2. Implement the Possession Buffer Logic
+    if closest_player_id_current_frame is None:
+        # If no ball or no tracker IDs, maintain status quo but reset buffer
+        possession_frame_buffer = 0
+        
+    elif closest_player_id_current_frame == current_possessing_player_id:
+        # If the closest player is the same as the current possessor, reset buffer
+        possession_frame_buffer = 0
+
+    elif closest_player_id_current_frame is not None:
+        # A NEW player is closest, start/increment the buffer
+        possession_frame_buffer += 1
+
+    
+    # 3. Check if the buffer threshold is met to switch possession
+    if possession_frame_buffer >= POSSESSION_THRESHOLD:
+        current_possessing_player_id = closest_player_id_current_frame
+        possession_frame_buffer = 0 # Reset buffer after switching
+    
+    # The ID used for labeling is the one stored globally
+    player_for_labeling = current_possessing_player_id
     
     # --- POSSESSION LOGIC END ---
 
@@ -97,8 +125,8 @@ def process_frame(frame: np.ndarray, index: int) -> np.ndarray:
             # Default label format
             label = f"#{tracker_id} {CLASS_NAMES_DICT[class_id]}"
             
-            # Check if this object is the closest player (the one with possession)
-            if tracker_id == closest_player_id:
+            # Check if this object is the possessing player (using the buffered ID)
+            if tracker_id == player_for_labeling:
                 label = f"🏀 POSS: #{tracker_id}"
                 
             labels.append(label)
@@ -153,4 +181,4 @@ while cap.isOpened():
 # Release resources
 cap.release()
 video_writer.release()
-print("Video processing finished. Output saved to:", OUTPUT_PATH)
+print("Video processing done. Output saved to:", OUTPUT_PATH)
